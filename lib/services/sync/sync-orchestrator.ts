@@ -223,6 +223,24 @@ export class SyncOrchestrator {
 
     this.logger.info(`담당자: ${options.assigneeName || '알 수 없음'}`);
 
+    // [임시 디버그] 담당자 0건 원인 확인용 — 확인 후 삭제
+    {
+      const id = options.assigneeAccountId || '';
+      this.logger.info(
+        `[debug] assigneeAccountId 길이=${id.length}, 앞뒤 공백=${id !== id.trim()}, 줄바꿈=${/[\r\n]/.test(id)}, 형식=${/^[0-9a-f:-]+$/i.test(id) ? '정상' : '이상'}`
+      );
+      const me = await jira.ignite.getMyself();
+      const meId = (me.data as { accountId?: string } | undefined)?.accountId;
+      this.logger.info(
+        `[debug] Ignite 인증: ${me.success ? '성공' : '실패 ' + (me.error ?? '')}, 인증 계정=담당자 ${meId === id ? '일치' : '불일치'}`
+      );
+      const probe = await jira.ignite.searchIssues(`project = ${sourceProjectKey} AND assignee = "${id.trim()}"`, 1, ['summary']);
+      const probeAll = await jira.ignite.searchIssues(`project = ${sourceProjectKey}`, 1, ['summary']);
+      this.logger.info(
+        `[debug] 기간 조건 없이 담당자 티켓=${probe.success ? probe.data?.issues?.length : '실패 ' + probe.error}, FEHG 아무 티켓=${probeAll.success ? probeAll.data?.issues?.length : '실패 ' + probeAll.error}`
+      );
+    }
+
     const result = await jira.ignite.searchAllIssues(jql, fields);
     if (result.success && result.data) {
       this.logger.info(
