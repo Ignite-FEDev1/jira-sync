@@ -11,6 +11,7 @@ import { jira } from '@/lib/services/jira';
 import { IGNITE_CUSTOM_FIELDS, HMG_CUSTOM_FIELDS, JIRA_ENDPOINTS } from '@/lib/constants/jira';
 import { ensureTargetEpic } from './epic-resolver';
 import { describeFetchError } from '@/lib/services/jira/client';
+import { IssueRefResolver, ISSUE_REF_REPLACE_TARGETS } from './issue-ref-resolver';
 
 const HMG_EPIC_LINK_FIELD = HMG_CUSTOM_FIELDS.EPIC_LINK;
 
@@ -43,7 +44,20 @@ const DEFAULT_PREFERRED_NAMES = [
  * FEHG → AUTOWAY/MEMBERSHIP 동기화 담당
  */
 export class HMGSyncService {
+  /** 설명란 번호 대체용 (동기화 실행마다 orchestrator 가 설정) */
+  private refResolver: IssueRefResolver | null = null;
+
   constructor(private logger: SyncLogger) {}
+
+  setRefResolver(resolver: IssueRefResolver | null): void {
+    this.refResolver = resolver;
+  }
+
+  private refResolverFor(targetProjectKey: string): IssueRefResolver | null {
+    return this.refResolver && ISSUE_REF_REPLACE_TARGETS.has(targetProjectKey)
+      ? this.refResolver
+      : null;
+  }
 
   /**
    * FEHG 부모 에픽이 있으면 대상 프로젝트의 동일 이름 에픽을 찾거나 신규 생성해서
@@ -248,6 +262,16 @@ export class HMGSyncService {
         syncProfileId
       );
 
+      // 1-2. 설명란의 소스 티켓 번호/링크를 대상 티켓 번호/링크로 대체 (FEHG-5193)
+      const refResolver = this.refResolverFor(targetProjectKey);
+      const originalDescription = mappedFields.description;
+      let unresolvedRefs: string[] = [];
+      if (refResolver && originalDescription) {
+        const rewritten = await refResolver.rewrite(fehgTicket.key, null, originalDescription);
+        mappedFields.description = rewritten.description;
+        unresolvedRefs = rewritten.unresolved;
+      }
+
       const autowayIssueType = await this.resolveCreateIssueType(targetProjectKey);
 
       // 2. 소스 링크 필드 병합
@@ -283,6 +307,12 @@ export class HMGSyncService {
 
       const createdKey = createResult.data.key;
       this.logger.success(`${createdKey}: ${targetProjectKey} 티켓 생성 완료`);
+
+      // 3-1. 새 짝 기록 + 자기 참조·같은 실행 참조는 실행 끝 후처리로 넘김
+      if (refResolver) {
+        refResolver.remember(fehgTicket.key, createdKey);
+        refResolver.markPendingIfNeeded(fehgTicket.key, createdKey, originalDescription, unresolvedRefs);
+      }
 
       // 4. FEHG 티켓의 link field에 URL 저장
       const targetUrl = `${JIRA_ENDPOINTS.HMG}/browse/${createdKey}`;
@@ -363,6 +393,16 @@ export class HMGSyncService {
         mappedFields,
         syncProfileId
       );
+
+      // 1-2. 설명란의 소스 티켓 번호/링크를 대상 티켓 번호/링크로 대체 (FEHG-5193)
+      //      설명란은 업데이트 때마다 소스 원문으로 덮어써지므로 여기서도 반드시 변환
+      const refResolver = this.refResolverFor(targetProjectKey);
+      const originalDescription = mappedFields.description;
+      if (refResolver && originalDescription) {
+        const rewritten = await refResolver.rewrite(fehgTicket.key, targetKey, originalDescription);
+        mappedFields.description = rewritten.description;
+        refResolver.markPendingIfNeeded(fehgTicket.key, targetKey, originalDescription, rewritten.unresolved);
+      }
 
       // 2. 소스 링크 필드 병합
       const sourceLinkFields = this.getSourceLinkFields(fehgTicket.key, profileInfo);

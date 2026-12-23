@@ -5,6 +5,7 @@ import { SyncOptions, SyncSummary, SyncResult, SyncLog } from './types';
 import { SyncLogger } from './logger';
 import { IgniteSyncService } from './ignite-sync.service';
 import { HMGSyncService } from './hmg-sync.service';
+import { IssueRefResolver, ISSUE_REF_REPLACE_TARGETS } from './issue-ref-resolver';
 import { chunkArray } from './field-mapper';
 import { initSprintCache, preloadSprintCache } from './sprint-mapper';
 import { clearDbMappingCache, getSyncProfileInfo, getSourceFieldsFromDb } from './db-field-mapper';
@@ -435,31 +436,54 @@ export class SyncOrchestrator {
     const allResults: SyncResult[] = [];
     const chunks = chunkArray(fehgTickets, chunkSize);
 
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i];
-      this.logger.info(
-        `${targetProject}: ${i + 1}/${chunks.length} 청크 처리 중 (${chunk.length}개 티켓)`
-      );
+    // 설명란 번호 대체 준비 (FEHG-5193): 이번 실행 티켓의 link field 로 캐시를 채움
+    let refResolver: IssueRefResolver | null = null;
+    if (isHmgInstance && ISSUE_REF_REPLACE_TARGETS.has(targetProject)) {
+      const profile = effectiveProfileId ? await getSyncProfileInfo(effectiveProfileId) : null;
+      refResolver = new IssueRefResolver({
+        sourcePrefix: this.getSourceProjectKey(),
+        targetProjectKey: targetProject,
+        linkFieldId: profile?.linkField || IGNITE_CUSTOM_FIELDS.HMG_JIRA_LINK,
+        logger: this.logger,
+      });
+      refResolver.seed(fehgTickets);
+      this.hmgSyncService.setRefResolver(refResolver);
+    }
 
-      // 청크 단위 병렬 처리
-      const chunkResults = await Promise.allSettled(
-        chunk.map((ticket) =>
-          isHmgInstance
-            ? this.hmgSyncService.syncTicket(ticket, assigneeAccountId, teamUsers, effectiveProfileId)
-            : this.igniteSyncService.syncTicket(ticket, targetProject as 'KQ', effectiveProfileId)
-        )
-      );
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        this.logger.info(
+          `${targetProject}: ${i + 1}/${chunks.length} 청크 처리 중 (${chunk.length}개 티켓)`
+        );
 
-      // 결과 수집
-      for (const result of chunkResults) {
-        if (result.status === 'fulfilled' && result.value) {
-          if (Array.isArray(result.value)) {
-            allResults.push(...result.value);
-          } else {
-            allResults.push(result.value);
+        // 청크 단위 병렬 처리
+        const chunkResults = await Promise.allSettled(
+          chunk.map((ticket) =>
+            isHmgInstance
+              ? this.hmgSyncService.syncTicket(ticket, assigneeAccountId, teamUsers, effectiveProfileId)
+              : this.igniteSyncService.syncTicket(ticket, targetProject as 'KQ', effectiveProfileId)
+          )
+        );
+
+        // 결과 수집
+        for (const result of chunkResults) {
+          if (result.status === 'fulfilled' && result.value) {
+            if (Array.isArray(result.value)) {
+              allResults.push(...result.value);
+            } else {
+              allResults.push(result.value);
+            }
           }
         }
       }
+
+      // 자기 참조·같은 실행에서 새로 생긴 티켓 참조로 못 바꾼 설명란만 다시 업데이트
+      if (refResolver) {
+        await refResolver.runPostPass();
+      }
+    } finally {
+      if (refResolver) this.hmgSyncService.setRefResolver(null);
     }
 
     const successCount = allResults.filter((r) => r.success).length;
